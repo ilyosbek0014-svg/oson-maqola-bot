@@ -80,7 +80,8 @@ def init_db():
                 status TEXT NOT NULL
             )
         """)
-                con.execute("""
+
+        con.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
@@ -88,7 +89,9 @@ def init_db():
                 started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
         con.commit()
+
 
 
 def create_order(user_id, topic, pages, price, language, article_type, article):
