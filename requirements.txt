@@ -2,3 +2,4 @@ python-telegram-bot==22.5
 openai
 python-docx
 reportlab
+google-genai
