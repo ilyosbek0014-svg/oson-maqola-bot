@@ -307,7 +307,7 @@ def set_cell_text(cell, value, bold=False, color=None):
     p.paragraph_format.space_after = Pt(2)
     run = p.add_run(str(value))
     run.font.name = "Times New Roman"
-    run.font.size = Pt(9)
+    run.font.size = Pt(13)
     run.bold = bold
     if color:
         run.font.color.rgb = color
@@ -336,7 +336,7 @@ def setup_word(doc):
 
     normal = doc.styles["Normal"]
     normal.font.name = "Times New Roman"
-    normal.font.size = Pt(12)
+    normal.font.size = Pt(15)
     normal.font.color.rgb = BODY_COLOR
     normal.paragraph_format.line_spacing = 1.5
     normal.paragraph_format.space_after = Pt(6)
