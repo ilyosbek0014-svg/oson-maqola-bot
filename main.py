@@ -3,7 +3,7 @@ import re
 import html
 import sqlite3
 import logging
-
+from reportlab.lib.enums import TA_RIGHT
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
