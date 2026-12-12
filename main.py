@@ -790,13 +790,16 @@ async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("❌ Rad etish", callback_data=f"reject:{order_id}")
     ]]
 
+    name = html.escape(user.first_name or "Ko‘rsatilmagan")
+    username = f"@{html.escape(user.username)}" if user.username else "Mavjud emas"
+
     caption = (
         f"🧾 YANGI TO‘LOV CHEKI\n"
-        f"👤 Ism: {user.first_name or 'Ko‘rsatilmagan'}\n"
+        f"👤 Ism: <a href=\"tg://user?id={user_id}\">{name}</a>\n"
         f"🆔 Telegram ID: {user_id}\n"
-        f"🔗 Username: @{user.username if user.username else 'Mavjud emas'}\n"
+        f"🔗 Username: {username}\n"
         f"📦 Buyurtma: #{order_id}\n"
-        f"📝 Mavzu: {order['topic'][:250]}\n"
+        f"📝 Mavzu: {html.escape(order['topic'][:250])}\n"
         f"📄 Sahifa: {order['pages']}\n"
         f"💰 Summa: {order['price']:,} so‘m\n\n"
         f"Bank ilovasidan pul tushganini tekshiring."
@@ -808,15 +811,17 @@ async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ADMIN_ID,
                 update.message.photo[-1].file_id,
                 caption=caption,
-                reply_markup=InlineKeyboardMarkup(keyboard)
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="HTML"
             )
         elif update.message.document:
             await context.bot.send_document(
                 ADMIN_ID,
                 update.message.document.file_id,
                 caption=caption,
-                reply_markup=InlineKeyboardMarkup(keyboard)
-            )
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="HTML"
+           )
         else:
             await update.message.reply_text("Chek rasmini yoki PDF faylini yuboring.")
             return
