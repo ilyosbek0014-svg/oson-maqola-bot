@@ -559,7 +559,7 @@ def pdf_blocks(blocks, body_style, heading_style):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-        user = update.effective_user
+    user = update.effective_user
     with connect_db() as con:
         con.execute("""
             INSERT OR IGNORE INTO users
@@ -571,7 +571,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_menu()
     )
 
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Sizda ruxsat yo‘q.")
+        return
 
+    with connect_db() as con:
+        users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        orders = con.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+
+        today = con.execute("""
+            SELECT COUNT(*) FROM users
+            WHERE date(started_at) = date('now', '+5 hours')
+        """).fetchone()[0]
+
+    await update.message.reply_text(
+        f"📊 BOT STATISTIKASI\n\n"
+        f"👥 Jami foydalanuvchilar: {users}\n"
+        f"🆕 Bugungi yangi foydalanuvchilar: {today}\n"
+        f"📝 Jami buyurtmalar: {orders}"
+    )
 async def new_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -846,6 +865,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CallbackQueryHandler(new_request, pattern=r"^new_request$"))
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(article|referat)$"))
     app.add_handler(CallbackQueryHandler(language, pattern=r"^(uz|ru|en)$"))
