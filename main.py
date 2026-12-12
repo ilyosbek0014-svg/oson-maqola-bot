@@ -270,6 +270,31 @@ def split_body_pages(article, expected_pages):
     return front, pages, back
 
 
+def build_article_prompt(topic, pages, language, article_type):
+    return f"""
+Sen professional ilmiy maqola va referatlar yozuvchi mutaxassissan.
+
+Mavzu: {topic}
+Asosiy sahifalar soni: {pages}
+Til: {language}
+Hujjat turi: {article_type}
+
+QAT'IY TALABLAR:
+1. Har bir asosiy sahifada 200–250 ta so'z bo'lsin.
+2. Har bir sahifani alohida [[BODY_PAGE_1]], [[BODY_PAGE_2]] kabi belgilardan boshlagin.
+3. Belgilar tartib raqami bo'yicha ketma-ket bo'lsin.
+4. Har bir sahifa mazmunan to'liq, ilmiy va batafsil yozilsin.
+5. Bir fikrni takrorlab hajmni sun'iy oshirma.
+6. Kirish, asosiy qism va xulosani mantiqiy tartibda joylashtir.
+7. Foydalanilgan adabiyotlar asosiy sahifalar so'z hisobiga kirmaydi.
+8. Sahifalar orasiga ortiqcha izoh yozma.
+9. Mavzuga mos ilmiy terminlar va aniq misollardan foydalan.
+
+Natijani faqat tayyor hujjat matni ko'rinishida qaytar.
+"""
+                
+
+
 # ---------------- AI GENERATION ----------------
 
 def generate_with_retry(prompt):
