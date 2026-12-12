@@ -270,8 +270,7 @@ def split_body_pages(article, expected_pages):
     return front, pages, back
 
 
-def build_article_prompt(topic, pages, language, article_type):
-    return f"""
+def build_article_prompt(topic, pages, language, article_type)
 
 
 # ---------------- AI GENERATION ----------------
