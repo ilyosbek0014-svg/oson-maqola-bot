@@ -262,7 +262,7 @@ def generate_with_retry(prompt):
     for attempt in range(max_attempts):
         try:
             result = client.models.generate_content(
-                model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                 contents=prompt
             )
             generated_text = (result.text or "").strip()
