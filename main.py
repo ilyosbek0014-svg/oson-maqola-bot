@@ -65,6 +65,7 @@ def connect_db():
     return con
 
 
+
 def init_db():
     with connect_db() as con:
         con.execute("""
@@ -90,8 +91,17 @@ def init_db():
             )
         """)
 
-        con.commit()
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS payment_receipts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
+        con.commit()
+        
 
 
 def create_order(user_id, topic, pages, price, language, article_type, article):
