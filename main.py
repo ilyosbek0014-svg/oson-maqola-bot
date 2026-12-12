@@ -141,7 +141,7 @@ def latest_payment_order(user_id):
 
 def price_for_pages(pages):
     if pages <= 10:
-        return 15000
+        return 10000
     if pages <= 15:
         return 20000
     if pages <= 30:
@@ -507,7 +507,7 @@ def make_pdf(order, output_path):
                 "Guruh: _____________________________________<br/><br/>"
                 "Talaba: ____________________________________<br/><br/>"
                 "Tekshiruvchi: ______________________________<br/><br/><br/>"
-                "Shahar — 2026", body
+                "Shahar       — 20__", body
             ),
             PageBreak(),
             Paragraph("MUNDARIJA", heading),
@@ -604,6 +604,56 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🆕 Bugungi yangi foydalanuvchilar: {today}\n"
         f"📝 Jami buyurtmalar: {orders}"
     )
+
+async def userid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Sizda ruxsat yo‘q.")
+        return
+
+    with connect_db() as con:
+        users = con.execute("""
+            SELECT
+                u.user_id,
+                u.first_name,
+                u.username,
+                COUNT(r.id) AS receipt_count
+            FROM users u
+            LEFT JOIN payment_receipts r
+                ON u.user_id = r.user_id
+            GROUP BY u.user_id
+            ORDER BY receipt_count DESC
+        """).fetchall()
+
+        total_users = con.execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        total_receipts = con.execute(
+            "SELECT COUNT(*) FROM payment_receipts"
+        ).fetchone()[0]
+
+    message = "👥 FOYDALANUVCHILAR VA CHEKLAR\n\n"
+
+    for i, user in enumerate(users, 1):
+        name = user["first_name"] or "Nomsiz"
+        username = f"@{user['username']}" if user["username"] else "Yo‘q"
+
+        message += (
+            f"{i}. {name}\n"
+            f"🆔 ID: {user['user_id']}\n"
+            f"🔗 Username: {username}\n"
+            f"🧾 Cheklar soni: {user['receipt_count']}\n\n"
+        )
+
+    message += (
+        "━━━━━━━━━━━━━━\n"
+        f"👥 Jami foydalanuvchilar: {total_users}\n"
+        f"🧾 Jami yuborilgan cheklar: {total_receipts}"
+    )
+
+    for start in range(0, len(message), 3500):
+        await update.message.reply_text(message[start:start + 3500])
+        
 async def new_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -718,11 +768,15 @@ only where genuinely useful and only with reliable data. Return content only.
         )
 
 
+
 async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    user_id = update.effective_user.id
+
+    user = update.effective_user
+    user_id = user.id
     order = latest_payment_order(user_id)
+
     if not order or order["status"] != "awaiting_payment":
         await update.message.reply_text(
             "Faol to‘lov buyurtmangiz topilmadi. Yangi buyurtma uchun /start yuboring."
@@ -730,35 +784,62 @@ async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     order_id = order["id"]
+
     keyboard = [[
         InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"approve:{order_id}"),
         InlineKeyboardButton("❌ Rad etish", callback_data=f"reject:{order_id}")
     ]]
+
     caption = (
-        f"💰 Yangi to‘lov cheki\nBuyurtma: #{order_id}\nMijoz ID: {user_id}\n"
-        f"Mavzu: {order['topic'][:250]}\nSahifa: {order['pages']}\n"
-        f"Summa: {order['price']:,} so‘m\n\nBank ilovasidan pul tushganini tekshiring."
+        f"🧾 YANGI TO‘LOV CHEKI\n"
+        f"👤 Ism: {user.first_name or 'Ko‘rsatilmagan'}\n"
+        f"🆔 Telegram ID: {user_id}\n"
+        f"🔗 Username: @{user.username if user.username else 'Mavjud emas'}\n"
+        f"📦 Buyurtma: #{order_id}\n"
+        f"📝 Mavzu: {order['topic'][:250]}\n"
+        f"📄 Sahifa: {order['pages']}\n"
+        f"💰 Summa: {order['price']:,} so‘m\n\n"
+        f"Bank ilovasidan pul tushganini tekshiring."
     )
+
     try:
         if update.message.photo:
             await context.bot.send_photo(
-                ADMIN_ID, update.message.photo[-1].file_id,
-                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
+                ADMIN_ID,
+                update.message.photo[-1].file_id,
+                caption=caption,
+                reply_markup=InlineKeyboardMarkup(keyboard)
             )
         elif update.message.document:
             await context.bot.send_document(
-                ADMIN_ID, update.message.document.file_id,
-                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
+                ADMIN_ID,
+                update.message.document.file_id,
+                caption=caption,
+                reply_markup=InlineKeyboardMarkup(keyboard)
             )
         else:
             await update.message.reply_text("Chek rasmini yoki PDF faylini yuboring.")
             return
+
+        with connect_db() as con:
+            con.execute(
+                "INSERT INTO payment_receipts (order_id, user_id) VALUES (?, ?)",
+                (order_id, user_id)
+            )
+            con.commit()
+
         update_status(order_id, "checking")
-        await update.message.reply_text("🕒 Chekingiz adminga yuborildi. Tekshiruv natijasini kuting.")
+
+        await update.message.reply_text(
+            "🕒 Chekingiz adminga yuborildi. Tekshiruv natijasini kuting."
+        )
+
     except Exception:
         logger.exception("Receipt forwarding failed")
-        await update.message.reply_text("Chekni yuborishda xatolik yuz berdi. Qayta urinib ko‘ring.")
-
+        await update.message.reply_text(
+            "Chekni yuborishda xatolik yuz berdi. Qayta urinib ko‘ring."
+        )
+        
 
 async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -878,6 +959,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("userid", userid))
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(CallbackQueryHandler(new_request, pattern=r"^new_request$"))
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(article|referat)$"))
