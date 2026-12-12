@@ -3,12 +3,16 @@ import re
 import html
 import sqlite3
 import logging
+import asyncio
+import time
+from pathlib import Path
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters
 )
+from telegram.error import Conflict, TelegramError
 from google import genai
 
 from docx import Document
@@ -23,7 +27,7 @@ from reportlab.platypus import (
 )
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
@@ -36,6 +40,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s"
 )
+logger = logging.getLogger(__name__)
 
 TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
@@ -43,16 +48,21 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 UZCARD_NUMBER = os.environ["UZCARD_NUMBER"]
 
 client = genai.Client(api_key=GEMINI_KEY)
-
-# If Render Persistent Disk is mounted, set DB_PATH to a file on that disk.
 DB_NAME = os.environ.get("DB_PATH", "orders.db")
-os.makedirs("generated", exist_ok=True)
+OUT_DIR = Path("generated")
+OUT_DIR.mkdir(exist_ok=True)
+
+NAVY_HEX = "1F3A59"
+NAVY = RGBColor(31, 58, 89)
+BODY_COLOR = RGBColor(35, 39, 45)
 
 
 # ---------------- DATABASE ----------------
 
 def connect_db():
-    return sqlite3.connect(DB_NAME)
+    con = sqlite3.connect(DB_NAME, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
 
 
 def init_db():
@@ -70,6 +80,7 @@ def init_db():
                 status TEXT NOT NULL
             )
         """)
+        con.commit()
 
 
 def create_order(user_id, topic, pages, price, language, article_type, article):
@@ -79,432 +90,52 @@ def create_order(user_id, topic, pages, price, language, article_type, article):
             (user_id, topic, pages, price, language, article_type, article, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_payment')
         """, (user_id, topic, pages, price, language, article_type, article))
+        con.commit()
         return cur.lastrowid
 
 
 def get_order(order_id):
     with connect_db() as con:
-        return con.execute(
-            "SELECT * FROM orders WHERE id=?", (order_id,)
-        ).fetchone()
+        row = con.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def update_status(order_id, status):
     with connect_db() as con:
-        con.execute(
-            "UPDATE orders SET status=? WHERE id=?", (status, order_id)
-        )
+        con.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+        con.commit()
 
 
 def latest_payment_order(user_id):
     with connect_db() as con:
-        return con.execute("""
+        row = con.execute("""
             SELECT * FROM orders
-            WHERE user_id=? AND status='awaiting_payment'
+            WHERE user_id=? AND status IN ('awaiting_payment','checking')
             ORDER BY id DESC LIMIT 1
         """, (user_id,)).fetchone()
+        return dict(row) if row else None
 
 
-# ---------------- BOT: START AND ORDER ----------------
+# ---------------- COMMON HELPERS ----------------
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    keyboard = [
+def price_for_pages(pages):
+    if pages <= 10:
+        return 15000
+    if pages <= 15:
+        return 20000
+    if pages <= 30:
+        return 30000
+    return 35000
+
+
+def main_menu():
+    return InlineKeyboardMarkup([
         [InlineKeyboardButton("📝 Maqola yaratish", callback_data="article")],
         [InlineKeyboardButton("📚 Referat", callback_data="referat")]
-    ]
-    await update.message.reply_text(
-        "Assalomu alaykum! OSON MAQOLA BOTga xush kelibsiz.\n\n"
-        "Kerakli xizmatni tanlang:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-async def new_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data.clear()
-    keyboard = [
-        [InlineKeyboardButton("📝 Maqola yaratish", callback_data="article")],
-        [InlineKeyboardButton("📚 Referat", callback_data="referat")]
-    ]
-    await query.message.reply_text(
-        "Yangi buyurtma uchun xizmatni tanlang:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data["type"] = query.data
-    context.user_data["step"] = "topic"
-    await query.message.reply_text("Mavzuni yuboring:")
-
-
-async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.message.text or "").strip()
-    step = context.user_data.get("step")
-
-    if step == "topic":
-        if not text:
-            await update.message.reply_text("Mavzuni matn ko‘rinishida yuboring.")
-            return
-        context.user_data["topic"] = text
-        context.user_data["step"] = "pages"
-        await update.message.reply_text("Necha sahifa kerak? (1–50)")
-        return
-
-    if step == "pages":
-        try:
-            pages = int(text)
-            if not 1 <= pages <= 50:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("1 dan 50 gacha son kiriting.")
-            return
-
-        if pages <= 10:
-            price = 15000
-        elif pages <= 15:
-            price = 20000
-        elif pages <= 30:
-            price = 30000
-        else:
-            price = 35000
-
-        context.user_data["pages"] = pages
-        context.user_data["price"] = price
-        context.user_data["step"] = "language"
-
-        keyboard = [[
-            InlineKeyboardButton("O‘zbek", callback_data="uz"),
-            InlineKeyboardButton("Русский", callback_data="ru"),
-            InlineKeyboardButton("English", callback_data="en")
-        ]]
-        await update.message.reply_text(
-            f"Buyurtma: {pages} sahifa\nNarx: {price:,} so‘m\n\nTilni tanlang:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-        return
-
-    await update.message.reply_text("Yangi buyurtma uchun /start yuboring.")
-
-
-# ---------------- AI CONTENT ----------------
-
-async def language(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if not all(k in context.user_data for k in ("topic", "pages", "price", "type")):
-        await query.message.reply_text("Buyurtma ma’lumotlari topilmadi. /start yuboring.")
-        return
-
-    context.user_data["language"] = query.data
-    context.user_data["step"] = "generating"
-    await query.message.reply_text("⏳ Buyurtmangiz tayyorlanmoqda...")
-
-    topic = context.user_data["topic"]
-    pages = context.user_data["pages"]
-    article_type = context.user_data["type"]
-    language_names = {"uz": "Uzbek", "ru": "Russian", "en": "English"}
-    lang_name = language_names.get(query.data, "Uzbek")
-
-    prompt = f"""
-Write a high-quality academic {article_type} on: {topic}
-Language: {lang_name}. Use formal academic language and reliable facts.
-
-MAIN BODY PAGE COUNT IS IMPORTANT: create exactly {pages} separately
-marked main-body page sections. Start each section on a new line using
-these exact markers, in order: [[BODY_PAGE_1]], [[BODY_PAGE_2]], ...
-through [[BODY_PAGE_{pages}]]. Do not omit, repeat, or renumber markers.
-Each marked section should contain about 200-230 words, suitable for one
-A4 page in Times New Roman 12 pt with 1.5 line spacing. Keep each section
-compact enough to fit on one page. Do not put a page marker inside a table.
-The markers are technical separators and must not appear as visible text
-in the final Word/PDF documents.
-
-For an article, put the title, abstract, and keywords BEFORE the first
-BODY_PAGE marker; this front matter is not part of the requested body
-page count. The marked body should contain introduction, numbered
-sections, and conclusion. Put the complete references/bibliography AFTER
-the final BODY_PAGE marker, under a standalone heading [[REFERENCES]].
-References are not included in the requested main-body page count.
-For a referat, begin the marked body with introduction, then numbered
-chapters/sections and conclusion. Its separate cover and contents pages
-are not part of the requested body page count.
-Do not invent a university, student, teacher, author, publication,
-citation, source, statistics, or facts. References must be real and
-verifiable; if uncertain, do not invent them.
-
-Use concise meaningful headings and readable connected paragraphs.
-Use Markdown tables only when they genuinely improve understanding;
-include relevant comparison/statistics tables where useful, but never
-invent data. Keep tables compact enough to fit within their body page.
-Do not add empty filler. Return document content only, with all {pages}
-page markers included exactly once and in order.
-"""
-
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt
-        )
-        article = (response.text or "").strip()
-        if not article:
-            raise ValueError("AI returned empty content")
-
-        page_markers = re.findall(
-            r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$",
-            article, flags=re.MULTILINE
-        )
-        expected_markers = [str(i) for i in range(1, pages + 1)]
-        if page_markers != expected_markers:
-            raise ValueError(
-                f"AI page markers mismatch: expected {pages}, got {len(page_markers)}"
-            )
-
-        order_id = create_order(
-            query.from_user.id, topic, pages, context.user_data["price"],
-            query.data, article_type, article
-        )
-        context.user_data["step"] = "payment"
-
-        await query.message.reply_text(
-            f"✅ Buyurtmangiz tayyor!\n\n"
-            f"Buyurtma raqami: #{order_id}\n"
-            f"Sahifalar: {pages}\n"
-            f"To‘lov: {context.user_data['price']:,} so‘m\n\n"
-            f"💳 Uzcard: {UZCARD_NUMBER}\n\n"
-            "To‘lovni amalga oshirib, chek rasmini yoki PDF faylini shu botga yuboring.\n"
-            "Chek tekshirilgach Word yoki PDF formatini tanlaysiz."
-        )
-    except Exception:
-        logging.exception("AI generation failed")
-        context.user_data["step"] = "error"
-        await query.message.reply_text(
-            "Maqola yaratishda xatolik yuz berdi. Keyinroq /start orqali qayta urinib ko‘ring."
-        )
-
-
-# ---------------- RECEIPT / ADMIN ----------------
-
-async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    order = latest_payment_order(user_id)
-
-    if not order:
-        await update.message.reply_text(
-            "Faol to‘lov buyurtmangiz topilmadi. Yangi buyurtma uchun /start yuboring."
-        )
-        return
-
-    order_id = order[0]
-    keyboard = [[
-        InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"approve:{order_id}"),
-        InlineKeyboardButton("❌ Rad etish", callback_data=f"reject:{order_id}")
-    ]]
-
-    caption = (
-        f"💰 Yangi to‘lov cheki\n\n"
-        f"Buyurtma: #{order_id}\n"
-        f"Mijoz ID: {user_id}\n"
-        f"Mavzu: {order[2][:250]}\n"
-        f"Sahifa: {order[3]}\n"
-        f"Summa: {order[4]:,} so‘m\n\n"
-        "Bank ilovasidan pul tushganini tekshiring."
-    )
-
-    try:
-        if update.message.photo:
-            await context.bot.send_photo(
-                ADMIN_ID, update.message.photo[-1].file_id,
-                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
-            )
-        elif update.message.document:
-            await context.bot.send_document(
-                ADMIN_ID, update.message.document.file_id,
-                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
-            )
-        else:
-            return
-
-        update_status(order_id, "checking")
-        await update.message.reply_text(
-            "🕒 Chekingiz adminga yuborildi. To‘lov tekshirilgach xabar beriladi."
-        )
-    except Exception:
-        logging.exception("Receipt forwarding failed")
-        await update.message.reply_text("Chekni yuborishda xatolik yuz berdi. Qayta urinib ko‘ring.")
-
-
-async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if query.from_user.id != ADMIN_ID:
-        await query.message.reply_text("Sizda ruxsat yo‘q.")
-        return
-
-    action, order_id_text = query.data.split(":")
-    order_id = int(order_id_text)
-    order = get_order(order_id)
-
-    if not order or order[8] != "checking":
-        await query.message.reply_text("Bu buyurtma allaqachon ko‘rib chiqilgan.")
-        return
-
-    user_id = order[1]
-
-    if action == "reject":
-        update_status(order_id, "rejected")
-        await context.bot.send_message(
-            user_id,
-            f"❌ #{order_id} buyurtma to‘lovi tasdiqlanmadi. "
-            "To‘lovni tekshirib, /start orqali qayta buyurtma bering."
-        )
-        await query.edit_message_caption(caption=f"❌ #{order_id} rad etildi.")
-        return
-
-    update_status(order_id, "approved")
-    keyboard = [
-        [
-            InlineKeyboardButton("📝 Word", callback_data=f"format:docx:{order_id}"),
-            InlineKeyboardButton("📕 PDF", callback_data=f"format:pdf:{order_id}")
-        ],
-        [InlineKeyboardButton("📚 Word + PDF", callback_data=f"format:both:{order_id}")]
-    ]
-    await context.bot.send_message(
-        user_id,
-        f"✅ #{order_id} to‘lovingiz tasdiqlandi!\n\nHujjat formatini tanlang:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    await query.edit_message_caption(caption=f"✅ #{order_id} to‘lov tasdiqlandi.")
-
-
-# ---------------- DOCUMENT PARSING ----------------
-
-def clean_markdown(text):
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"__(.*?)__", r"\1", text)
-    text = re.sub(r"(?<!\*)\*(?!\*)(.*?)\*(?!\*)", r"\1", text)
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    return text.strip()
-
-
-def is_heading(line):
-    s = line.strip()
-    if not s or len(s) > 110:
-        return False
-    if s.startswith("#"):
-        return True
-    if re.match(r"^(\d+(\.\d+)*[.)]?\s+|[IVX]+\.\s+)", s):
-        return True
-    upper = s.upper()
-    terms = (
-        "KIRISH", "XULOSA", "FOYDALANILGAN ADABIYOTLAR",
-        "ASOSIY QISM", "MUNDARIJA", "INTRODUCTION", "CONCLUSION",
-        "REFERENCES", "CONTENTS", "ВВЕДЕНИЕ", "ЗАКЛЮЧЕНИЕ",
-        "СПИСОК ЛИТЕРАТУРЫ", "FOYDALANILGAN ADABIYOTLAR"
-    )
-    return upper.startswith(terms)
-
-
-def parse_content(article):
-    """Return ordered paragraph/table blocks from Markdown-like AI text."""
-    lines = article.splitlines()
-    blocks = []
-    paragraph = []
-    table_rows = []
-
-    def flush_paragraph():
-        if paragraph:
-            blocks.append(("p", clean_markdown(" ".join(paragraph))))
-            paragraph.clear()
-
-    def flush_table():
-        if table_rows:
-            rows = []
-            for raw in table_rows:
-                cells = [clean_markdown(c.strip()) for c in raw.strip().strip("|").split("|")]
-                if cells and any(cells):
-                    rows.append(cells)
-            if rows:
-                width = max(len(r) for r in rows)
-                rows = [r + [""] * (width - len(r)) for r in rows]
-                # Remove Markdown separator rows.
-                rows = [r for r in rows if not all(re.fullmatch(r":?-{3,}:?", c or "-") for c in r)]
-                if rows:
-                    blocks.append(("table", rows))
-            table_rows.clear()
-
-    for raw in lines:
-        line = raw.strip()
-        if line.startswith("|") and "|" in line[1:]:
-            flush_paragraph()
-            table_rows.append(line)
-            continue
-        flush_table()
-        if not line:
-            flush_paragraph()
-        elif is_heading(line):
-            flush_paragraph()
-            blocks.append(("h", clean_markdown(line.lstrip("# ").strip())))
-        else:
-            paragraph.append(line)
-
-    flush_table()
-    flush_paragraph()
-    return blocks
-
-
-def split_body_pages(article, expected_pages):
-    """Return front matter, exact marked body sections, and non-counted references."""
-    pattern = re.compile(r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$", re.MULTILINE)
-    matches = list(pattern.finditer(article))
-    if not matches:
-        raise ValueError("AI output does not contain page markers")
-
-    front_matter = article[:matches[0].start()].strip()
-    pages = []
-    back_matter = ""
-    for index, match in enumerate(matches):
-        start = match.end()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(article)
-        section = article[start:end].strip()
-        if index == len(matches) - 1:
-            ref_match = re.search(
-                r"(?im)^\s*(?:\[\[REFERENCES\]\]|FOYDALANILGAN ADABIYOTLAR|REFERENCES|СПИСОК ЛИТЕРАТУРЫ)\s*$",
-                section
-            )
-            if ref_match:
-                pages.append(section[:ref_match.start()].strip())
-                back_matter = section[ref_match.start():].strip()
-                back_matter = re.sub(
-                    r"(?im)^\s*\[\[REFERENCES\]\]\s*$",
-                    "FOYDALANILGAN ADABIYOTLAR", back_matter
-                )
-                back_matter = re.sub(
-                    r"(?im)^(FOYDALANILGAN ADABIYOTLAR)\s*\n\s*\1\b",
-                    r"\1", back_matter
-                )
-            else:
-                pages.append(section)
-        else:
-            pages.append(section)
-
-    if len(pages) != expected_pages:
-        raise ValueError(
-            f"Expected {expected_pages} body pages, received {len(pages)}"
-        )
-    if any(not page for page in pages):
-        raise ValueError("One or more requested body pages are empty")
-    return front_matter, pages, back_matter
+    ])
 
 
 def safe_topic_filename(topic, max_length=70):
-    """Create a readable, cross-platform filename from the requested topic."""
     value = re.sub(r'[\\/:*?"<>|]+', " ", str(topic))
     value = re.sub(r"\s+", "_", value.strip())
     value = "".join(ch for ch in value if ch.isalnum() or ch in "_-.")
@@ -512,11 +143,156 @@ def safe_topic_filename(topic, max_length=70):
     return value or "Mavzu"
 
 
-# ---------------- WORD DESIGN ----------------
+def clean_markdown(value):
+    value = re.sub(r"\*\*(.*?)\*\*", r"\1", value)
+    value = re.sub(r"__(.*?)__", r"\1", value)
+    value = re.sub(r"(?<!\*)\*(?!\*)(.*?)\*(?!\*)", r"\1", value)
+    value = re.sub(r"`([^`]*)`", r"\1", value)
+    return value.strip()
 
-NAVY = RGBColor(31, 58, 89)
-MUTED = RGBColor(100, 112, 128)
 
+def is_heading(line):
+    s = line.strip()
+    if not s or len(s) > 120:
+        return False
+    if s.startswith("#"):
+        return True
+    if re.match(r"^(\d+(\.\d+)*[.)]?\s+|[IVX]+\.\s+)", s):
+        return True
+    upper = s.upper()
+    return upper.startswith((
+        "KIRISH", "XULOSA", "FOYDALANILGAN ADABIYOTLAR",
+        "ASOSIY QISM", "MUNDARIJA", "INTRODUCTION", "CONCLUSION",
+        "REFERENCES", "CONTENTS", "ВВЕДЕНИЕ", "ЗАКЛЮЧЕНИЕ",
+        "СПИСОК ЛИТЕРАТУРЫ"
+    ))
+
+
+def parse_content(content):
+    blocks, paragraph, table_rows = [], [], []
+
+    def flush_paragraph():
+        if paragraph:
+            joined = clean_markdown(" ".join(paragraph))
+            if joined:
+                blocks.append(("p", joined))
+            paragraph.clear()
+
+    def flush_table():
+        if table_rows:
+            rows = []
+            for raw in table_rows:
+                cells = [clean_markdown(c.strip()) for c in raw.strip().strip("|").split("|")]
+                if any(cells):
+                    rows.append(cells)
+            if rows:
+                width = max(map(len, rows))
+                rows = [r + [""] * (width - len(r)) for r in rows]
+                rows = [
+                    r for r in rows
+                    if not all(re.fullmatch(r":?-{3,}:?", c or "-") for c in r)
+                ]
+                if rows:
+                    blocks.append(("table", rows))
+            table_rows.clear()
+
+    for raw in content.splitlines():
+        line = raw.strip()
+        if line.startswith("|") and "|" in line[1:]:
+            flush_paragraph()
+            table_rows.append(line)
+        else:
+            flush_table()
+            if not line:
+                flush_paragraph()
+            elif is_heading(line):
+                flush_paragraph()
+                blocks.append(("h", clean_markdown(line.lstrip("# ").strip())))
+            else:
+                paragraph.append(line)
+    flush_table()
+    flush_paragraph()
+    return blocks
+
+
+def split_body_pages(article, expected_pages):
+    pattern = re.compile(r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$", re.MULTILINE)
+    matches = list(pattern.finditer(article))
+    numbers = [m.group(1) for m in matches]
+    if numbers != [str(i) for i in range(1, expected_pages + 1)]:
+        raise ValueError("AI sahifa belgilari noto‘g‘ri yoki to‘liq emas.")
+
+    front = article[:matches[0].start()].strip()
+    pages = []
+    back = ""
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(article)
+        section = article[match.end():end].strip()
+        if i == expected_pages - 1:
+            ref = re.search(
+                r"(?im)^\s*(?:\[\[REFERENCES\]\]|FOYDALANILGAN ADABIYOTLAR|REFERENCES|СПИСОК ЛИТЕРАТУРЫ)\s*$",
+                section
+            )
+            if ref:
+                pages.append(section[:ref.start()].strip())
+                back = re.sub(
+                    r"(?im)^\s*\[\[REFERENCES\]\]\s*$",
+                    "FOYDALANILGAN ADABIYOTLAR", section[ref.start():].strip()
+                )
+            else:
+                pages.append(section)
+        else:
+            pages.append(section)
+
+    if any(not p for p in pages):
+        raise ValueError("AI ayrim sahifalarni bo‘sh qaytardi.")
+    return front, pages, back
+
+
+# ---------------- AI GENERATION ----------------
+
+def generate_with_retry(prompt):
+    """
+    Gemini vaqtinchalik 503/429/5xx yoki tarmoq xatolarida
+    eksponensial kutish bilan qayta urinadi.
+    """
+    last_error = None
+    max_attempts = 5
+
+    for attempt in range(max_attempts):
+        try:
+            result = client.models.generate_content(
+                model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                contents=prompt
+            )
+            generated_text = (result.text or "").strip()
+            if not generated_text:
+                raise ValueError("AI bo‘sh javob qaytardi.")
+            return generated_text
+
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "Gemini so‘rovi bajarilmadi (%s/%s): %s",
+                attempt + 1, max_attempts, exc
+            )
+
+            if attempt < max_attempts - 1:
+                wait_seconds = min(2 ** (attempt + 1), 20)
+                logger.info(
+                    "Gemini qayta urinishi uchun %s soniya kutilmoqda.",
+                    wait_seconds
+                )
+                time.sleep(wait_seconds)
+
+    logger.error("Gemini barcha qayta urinishlardan keyin ham javob bermadi.")
+    raise RuntimeError(
+        "Google Gemini hozir vaqtincha band yoki mavjud emas. "
+        "Birozdan keyin qayta urinib ko‘ring."
+    ) from last_error
+
+
+# ---------------- WORD DOCUMENT ----------------
 
 def shade_cell(cell, fill):
     tc_pr = cell._tc.get_or_add_tcPr()
@@ -525,13 +301,13 @@ def shade_cell(cell, fill):
     tc_pr.append(shd)
 
 
-def set_cell_text(cell, text, bold=False, color=None):
+def set_cell_text(cell, value, bold=False, color=None):
     cell.text = ""
     p = cell.paragraphs[0]
-    p.paragraph_format.space_after = Pt(3)
-    run = p.add_run(text)
+    p.paragraph_format.space_after = Pt(2)
+    run = p.add_run(str(value))
     run.font.name = "Times New Roman"
-    run.font.size = Pt(10)
+    run.font.size = Pt(9)
     run.bold = bold
     if color:
         run.font.color.rgb = color
@@ -555,15 +331,13 @@ def add_word_page_number(paragraph):
 
 def setup_word(doc):
     sec = doc.sections[0]
-    sec.top_margin = Cm(2.2)
-    sec.bottom_margin = Cm(2)
-    sec.left_margin = Cm(3)
-    sec.right_margin = Cm(1.8)
+    sec.top_margin, sec.bottom_margin = Cm(2.2), Cm(2)
+    sec.left_margin, sec.right_margin = Cm(3), Cm(1.8)
 
     normal = doc.styles["Normal"]
     normal.font.name = "Times New Roman"
     normal.font.size = Pt(12)
-    normal.font.color.rgb = RGBColor(35, 39, 45)
+    normal.font.color.rgb = BODY_COLOR
     normal.paragraph_format.line_spacing = 1.5
     normal.paragraph_format.space_after = Pt(6)
 
@@ -573,412 +347,484 @@ def setup_word(doc):
         style.font.size = Pt(14 if name == "Heading 1" else 12)
         style.font.bold = True
         style.font.color.rgb = NAVY
-        style.paragraph_format.space_before = Pt(12)
-        style.paragraph_format.space_after = Pt(6)
-
-    header = sec.header.paragraphs[0]
-    header.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    r = header.add_run("OSON MAQOLA BOT")
-    r.font.name = "Arial"
-    r.font.size = Pt(8)
-    r.font.color.rgb = MUTED
+        style.paragraph_format.space_before = Pt(10)
+        style.paragraph_format.space_after = Pt(5)
 
     add_word_page_number(sec.footer.paragraphs[0])
 
 
-def add_cover_word(doc, topic):
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(20)
-    r = p.add_run("TA’LIM MUASSASASI")
-    r.bold = True
-    r.font.size = Pt(16)
-    r.font.color.rgb = NAVY
-
-    for label in (
-        "Universitet / institut: __________________________________",
-        "Fakultet: ______________________________________________",
-        "Yo‘nalish: _____________________________________________"
-    ):
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.paragraph_format.space_before = Pt(8)
-        p.add_run(label)
-
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(55)
-    r = p.add_run("REFERAT")
-    r.bold = True
-    r.font.size = Pt(22)
-    r.font.color.rgb = NAVY
-
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(18)
-    r = p.add_run("Mavzu: " + topic)
-    r.bold = True
-    r.font.size = Pt(15)
-
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    p.paragraph_format.space_before = Pt(55)
-    p.add_run("Bajardi: __________________________\n\n")
-    p.add_run("Tekshirdi: _________________________")
-
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(55)
-    p.add_run("Shahar: __________________    2026-yil")
-
-    doc.add_page_break()
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run("MUNDARIJA")
-    r.bold = True
-    r.font.size = Pt(16)
-    r.font.color.rgb = NAVY
-    p = doc.add_paragraph()
-    p.add_run("Kirish\nAsosiy qism\nXulosa\nFoydalanilgan adabiyotlar")
-    doc.add_page_break()
+def add_word_blocks(doc, blocks):
+    for kind, value in blocks:
+        if kind == "h":
+            p = doc.add_paragraph(style="Heading 1")
+            p.paragraph_format.keep_with_next = True
+            p.add_run(value)
+        elif kind == "p":
+            p = doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            p.add_run(value)
+        elif kind == "table":
+            rows = value
+            table = doc.add_table(rows=len(rows), cols=len(rows[0]))
+            table.alignment = WD_TABLE_ALIGNMENT.CENTER
+            table.style = "Table Grid"
+            for r, row in enumerate(rows):
+                for c, item in enumerate(row):
+                    cell = table.cell(r, c)
+                    set_cell_text(
+                        cell, item, bold=(r == 0),
+                        color=RGBColor(255, 255, 255) if r == 0 else BODY_COLOR
+                    )
+                    if r == 0:
+                        shade_cell(cell, NAVY_HEX)
+            doc.add_paragraph()
 
 
-def make_word(order, filename):
+def make_docx(order, output_path):
+    front, pages, back = split_body_pages(order["article"], order["pages"])
     doc = Document()
     setup_word(doc)
-    topic, article_type, article = order[2], order[6], order[7]
 
-    front_matter, body_pages, back_matter = split_body_pages(article, order[3])
-
-    if article_type == "referat":
-        add_cover_word(doc, topic)
-    else:
+    if order["article_type"] == "referat":
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        r = p.add_run(topic.upper())
+        p.paragraph_format.space_before = Pt(70)
+        r = p.add_run("REFERAT")
         r.bold = True
-        r.font.size = Pt(16)
+        r.font.name = "Times New Roman"
+        r.font.size = Pt(20)
         r.font.color.rgb = NAVY
-        if front_matter:
-            for kind, content in parse_content(front_matter):
-                if kind == "h":
-                    doc.add_paragraph(content, style="Heading 1")
-                elif kind == "p":
-                    p = doc.add_paragraph(content)
-                    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-            doc.add_page_break()
-
-    for page_index, page_text in enumerate(body_pages):
-        if page_index:
-            doc.add_page_break()
-        for kind, content in parse_content(page_text):
-            if kind == "h":
-                doc.add_paragraph(content, style="Heading 1")
-            elif kind == "table":
-                table = doc.add_table(rows=0, cols=len(content[0]))
-                table.alignment = WD_TABLE_ALIGNMENT.CENTER
-                table.style = "Table Grid"
-                for ri, row in enumerate(content):
-                    cells = table.add_row().cells
-                    for ci, value in enumerate(row):
-                        set_cell_text(
-                            cells[ci], value,
-                            bold=(ri == 0),
-                            color=RGBColor(255, 255, 255) if ri == 0 else None
-                        )
-                        if ri == 0:
-                            shade_cell(cells[ci], "1F3A59")
-                        elif ri % 2 == 0:
-                            shade_cell(cells[ci], "F1F4F8")
-                doc.add_paragraph()
-            else:
-                p = doc.add_paragraph()
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                p.paragraph_format.first_line_indent = Cm(1)
-                p.add_run(content)
-
-    if back_matter:
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_before = Pt(35)
+        p.add_run(f"Mavzu: {order['topic']}").bold = True
+        for line in (
+            "\n\nUniversitet: ______________________________",
+            "\nFakultet: __________________________________",
+            "\nGuruh: _____________________________________",
+            "\nTalaba: ____________________________________",
+            "\nTekshiruvchi: ______________________________",
+            "\n\n\nShahar — 2026"
+        ):
+            p.add_run(line)
         doc.add_page_break()
-        for kind, content in parse_content(back_matter):
-            if kind == "h":
-                doc.add_paragraph(content, style="Heading 1")
-            elif kind == "p":
-                p = doc.add_paragraph(content)
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-            elif kind == "table":
-                table = doc.add_table(rows=0, cols=len(content[0]))
-                table.alignment = WD_TABLE_ALIGNMENT.CENTER
-                table.style = "Table Grid"
-                for ri, row in enumerate(content):
-                    cells = table.add_row().cells
-                    for ci, value in enumerate(row):
-                        set_cell_text(cells[ci], value, bold=(ri == 0),
-                                      color=RGBColor(255, 255, 255) if ri == 0 else None)
-                        if ri == 0:
-                            shade_cell(cells[ci], "1F3A59")
-                        elif ri % 2 == 0:
-                            shade_cell(cells[ci], "F1F4F8")
+        p = doc.add_paragraph("MUNDARIJA", style="Heading 1")
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        for title in ("Kirish", "Asosiy boblar", "Xulosa", "Foydalanilgan adabiyotlar"):
+            doc.add_paragraph(title)
+        doc.add_page_break()
+    elif front:
+        add_word_blocks(doc, parse_content(front))
+        doc.add_page_break()
 
-    doc.save(filename)
+    for i, page in enumerate(pages):
+        if i:
+            doc.add_page_break()
+        add_word_blocks(doc, parse_content(page))
+
+    if back:
+        doc.add_page_break()
+        add_word_blocks(doc, parse_content(back))
+
+    doc.save(output_path)
 
 
-# ---------------- PDF DESIGN ----------------
+# ---------------- PDF DOCUMENT ----------------
 
-def pdf_fonts():
-    regular_paths = [
+def register_pdf_font():
+    candidates = [
+        "/usr/share/fonts/truetype/msttcorefonts/times.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf"
     ]
-    bold_paths = [
+    bold_candidates = [
+        "/usr/share/fonts/truetype/msttcorefonts/timesbd.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        "/usr/share/fonts/truetype/liberation2/LiberationSerif-Bold.ttf"
     ]
-    regular = next((p for p in regular_paths if os.path.exists(p)), None)
-    bold = next((p for p in bold_paths if os.path.exists(p)), None)
+    regular = next((p for p in candidates if os.path.exists(p)), None)
+    bold = next((p for p in bold_candidates if os.path.exists(p)), None)
     if regular and bold:
         if "Academic" not in pdfmetrics.getRegisteredFontNames():
             pdfmetrics.registerFont(TTFont("Academic", regular))
-        if "Academic-Bold" not in pdfmetrics.getRegisteredFontNames():
             pdfmetrics.registerFont(TTFont("Academic-Bold", bold))
         return "Academic", "Academic-Bold"
-    return "Helvetica", "Helvetica-Bold"
+    return "Times-Roman", "Times-Bold"
 
 
-def pdf_page(canvas, doc):
-    canvas.saveState()
-    canvas.setStrokeColor(colors.HexColor("#D8DEE8"))
-    canvas.setLineWidth(0.5)
-    canvas.line(2 * cm, 1.55 * cm, A4[0] - 2 * cm, 1.55 * cm)
-    canvas.setFont("Helvetica", 8)
-    canvas.setFillColor(colors.HexColor("#667085"))
-    canvas.drawCentredString(A4[0] / 2, 1.05 * cm, str(doc.page))
-    canvas.restoreState()
-
-
-def add_cover_pdf(story, topic, styles, font, bold_font):
-    story.append(Spacer(1, 1.1 * cm))
-    story.append(Paragraph("TA’LIM MUASSASASI", styles["CoverInstitution"]))
-    story.append(Spacer(1, 0.7 * cm))
-    for label in (
-        "Universitet / institut: __________________________________",
-        "Fakultet: ______________________________________________",
-        "Yo‘nalish: _____________________________________________"
-    ):
-        story.append(Paragraph(label, styles["CoverLine"]))
-        story.append(Spacer(1, 0.25 * cm))
-
-    story.append(Spacer(1, 2.0 * cm))
-    story.append(Paragraph("REFERAT", styles["CoverTitle"]))
-    story.append(Spacer(1, 0.5 * cm))
-    story.append(Paragraph("Mavzu: " + html.escape(topic), styles["CoverTopic"]))
-    story.append(Spacer(1, 2.0 * cm))
-    story.append(Paragraph("Bajardi: __________________________", styles["CoverRight"]))
-    story.append(Paragraph("Tekshirdi: _________________________", styles["CoverRight"]))
-    story.append(Spacer(1, 2.0 * cm))
-    story.append(Paragraph("Shahar: __________________    2026-yil", styles["CoverCenter"]))
-    story.append(PageBreak())
-    story.append(Paragraph("MUNDARIJA", styles["CoverTitle"]))
-    story.append(Spacer(1, 0.5 * cm))
-    story.append(Paragraph(
-        "Kirish<br/>Asosiy qism<br/>Xulosa<br/>Foydalanilgan adabiyotlar",
-        styles["Body"]
-    ))
-    story.append(PageBreak())
-
-
-def make_pdf(order, filename):
-    font, bold_font = pdf_fonts()
-    base = getSampleStyleSheet()
-
-    title_style = ParagraphStyle(
-        "DocTitle", parent=base["Title"], fontName=bold_font,
-        fontSize=16, leading=21, alignment=TA_CENTER,
-        textColor=colors.HexColor("#1F3A59"), spaceAfter=18
+def make_pdf(order, output_path):
+    front, pages, back = split_body_pages(order["article"], order["pages"])
+    regular_font, bold_font = register_pdf_font()
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle(
+        "AcademicBody", parent=styles["BodyText"], fontName=regular_font,
+        fontSize=10.5, leading=16, alignment=TA_JUSTIFY,
+        textColor=colors.HexColor("#23272D"), spaceAfter=7
     )
-    heading_style = ParagraphStyle(
-        "DocHeading", parent=base["Heading2"], fontName=bold_font,
-        fontSize=12, leading=16, textColor=colors.HexColor("#1F3A59"),
-        spaceBefore=12, spaceAfter=7, keepWithNext=True
+    heading = ParagraphStyle(
+        "AcademicHeading", parent=styles["Heading2"], fontName=bold_font,
+        fontSize=13, leading=17, textColor=colors.HexColor("#1F3A59"),
+        spaceBefore=9, spaceAfter=6, keepWithNext=True
     )
-    body_style = ParagraphStyle(
-        "Body", parent=base["BodyText"], fontName=font,
-        fontSize=12, leading=18, alignment=TA_JUSTIFY,
-        spaceAfter=6
+    centered = ParagraphStyle(
+        "AcademicCenter", parent=body, alignment=TA_CENTER
     )
-    cover_institution = ParagraphStyle(
-        "CoverInstitution", parent=body_style, fontName=bold_font,
-        fontSize=15, leading=20, alignment=TA_CENTER,
-        textColor=colors.HexColor("#1F3A59"), spaceAfter=12
-    )
-    cover_line = ParagraphStyle(
-        "CoverLine", parent=body_style, fontSize=10,
-        alignment=TA_CENTER, leading=17
-    )
-    cover_title = ParagraphStyle(
-        "CoverTitle", parent=body_style, fontName=bold_font,
-        fontSize=21, leading=26, alignment=TA_CENTER,
-        textColor=colors.HexColor("#1F3A59"), spaceAfter=12
-    )
-    cover_topic = ParagraphStyle(
-        "CoverTopic", parent=body_style, fontName=bold_font,
-        fontSize=13, leading=18, alignment=TA_CENTER
-    )
-    cover_right = ParagraphStyle(
-        "CoverRight", parent=body_style, alignment=TA_RIGHT, leading=20
-    )
-    cover_center = ParagraphStyle(
-        "CoverCenter", parent=body_style, alignment=TA_CENTER
-    )
-
-    styles = {
-        "Body": body_style,
-        "CoverInstitution": cover_institution,
-        "CoverLine": cover_line,
-        "CoverTitle": cover_title,
-        "CoverTopic": cover_topic,
-        "CoverRight": cover_right,
-        "CoverCenter": cover_center
-    }
 
     story = []
-    topic, article_type, article = order[2], order[6], order[7]
-
-    front_matter, body_pages, back_matter = split_body_pages(article, order[3])
-
-    if article_type == "referat":
-        add_cover_pdf(story, topic, styles, font, bold_font)
-    else:
-        story.append(Paragraph(html.escape(topic), title_style))
-        if front_matter:
-            for kind, content in parse_content(front_matter):
-                if kind == "h":
-                    story.append(Paragraph(html.escape(content), heading_style))
-                elif kind == "p":
-                    story.append(Paragraph(html.escape(content), body_style))
-            story.append(PageBreak())
-
-    for page_index, page_text in enumerate(body_pages):
-        if page_index:
-            story.append(PageBreak())
-        for kind, content in parse_content(page_text):
-            if kind == "h":
-                story.append(Paragraph(html.escape(content), heading_style))
-            elif kind == "table":
-                data = []
-                for row in content:
-                    data.append([
-                        Paragraph(html.escape(cell), body_style)
-                        for cell in row
-                    ])
-                t = Table(data, repeatRows=1, hAlign="CENTER")
-                t.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C8D0DC")),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1),
-                     [colors.white, colors.HexColor("#F1F4F8")]),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, -1), 5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
-                ]))
-                story.append(t)
-                story.append(Spacer(1, 10))
-            else:
-                safe = html.escape(content).replace("\n", "<br/>")
-                story.append(Paragraph(safe, body_style))
-
-    if back_matter:
+    if order["article_type"] == "referat":
+        story += [
+            Spacer(1, 4 * cm),
+            Paragraph("REFERAT", ParagraphStyle(
+                "CoverTitle", parent=heading, fontSize=20, alignment=TA_CENTER
+            )),
+            Spacer(1, 1.2 * cm),
+            Paragraph(f"Mavzu: {html.escape(order['topic'])}", centered),
+            Spacer(1, 2 * cm),
+            Paragraph(
+                "Universitet: ______________________________<br/><br/>"
+                "Fakultet: __________________________________<br/><br/>"
+                "Guruh: _____________________________________<br/><br/>"
+                "Talaba: ____________________________________<br/><br/>"
+                "Tekshiruvchi: ______________________________<br/><br/><br/>"
+                "Shahar — 2026", body
+            ),
+            PageBreak(),
+            Paragraph("MUNDARIJA", heading),
+            Paragraph("Kirish<br/>Asosiy boblar<br/>Xulosa<br/>Foydalanilgan adabiyotlar", body),
+            PageBreak()
+        ]
+    elif front:
+        story.extend(pdf_blocks(parse_content(front), body, heading))
         story.append(PageBreak())
-        for kind, content in parse_content(back_matter):
-            if kind == "h":
-                story.append(Paragraph(html.escape(content), heading_style))
-            elif kind == "p":
-                story.append(Paragraph(html.escape(content), body_style))
-            elif kind == "table":
-                data = [[Paragraph(html.escape(cell), body_style) for cell in row]
-                        for row in content]
-                t = Table(data, repeatRows=1, hAlign="CENTER")
-                t.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C8D0DC")),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1),
-                     [colors.white, colors.HexColor("#F1F4F8")]),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
-                ]))
-                story.append(t)
+
+    for i, page in enumerate(pages):
+        if i:
+            story.append(PageBreak())
+        story.extend(pdf_blocks(parse_content(page), body, heading))
+    if back:
+        story.append(PageBreak())
+        story.extend(pdf_blocks(parse_content(back), body, heading))
+
+    def footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(regular_font, 9)
+        canvas.setFillColor(colors.HexColor("#647080"))
+        canvas.drawCentredString(A4[0] / 2, 1.1 * cm, str(doc.page))
+        canvas.restoreState()
 
     pdf = SimpleDocTemplate(
-        filename, pagesize=A4,
+        str(output_path), pagesize=A4,
         rightMargin=1.8 * cm, leftMargin=3 * cm,
         topMargin=2.2 * cm, bottomMargin=2 * cm
     )
-    pdf.build(story, onFirstPage=pdf_page, onLaterPages=pdf_page)
+    pdf.build(story, onFirstPage=footer, onLaterPages=footer)
 
 
-# ---------------- FORMAT DELIVERY ----------------
+def pdf_blocks(blocks, body_style, heading_style):
+    result = []
+    for kind, value in blocks:
+        if kind == "h":
+            result.append(Paragraph(html.escape(value), heading_style))
+        elif kind == "p":
+            result.append(Paragraph(html.escape(value).replace("\n", "<br/>"), body_style))
+        elif kind == "table":
+            data = [
+                [Paragraph(html.escape(str(cell)), body_style) for cell in row]
+                for row in value
+            ]
+            tbl = Table(data, repeatRows=1, hAlign="CENTER")
+            tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#AAB2BC")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4)
+            ]))
+            result.extend([tbl, Spacer(1, 8)])
+    return result
+
+
+# ---------------- TELEGRAM HANDLERS ----------------
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text(
+        "Assalomu alaykum! OSON MAQOLA BOTga xush kelibsiz.\n\nKerakli xizmatni tanlang:",
+        reply_markup=main_menu()
+    )
+
+
+async def new_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    await query.message.reply_text(
+        "Yangi buyurtma uchun xizmatni tanlang:",
+        reply_markup=main_menu()
+    )
+
+
+async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data["type"] = query.data
+    context.user_data["step"] = "topic"
+    await query.message.reply_text("Mavzuni yuboring:")
+
+
+async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+    text = update.message.text.strip()
+    step = context.user_data.get("step")
+
+    if step == "topic":
+        if not text:
+            await update.message.reply_text("Mavzuni matn ko‘rinishida yuboring.")
+            return
+        context.user_data["topic"] = text
+        context.user_data["step"] = "pages"
+        await update.message.reply_text("Necha sahifa kerak? (1–50)")
+        return
+
+    if step == "pages":
+        try:
+            pages = int(text)
+            if not 1 <= pages <= 50:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("1 dan 50 gacha son kiriting.")
+            return
+        price = price_for_pages(pages)
+        context.user_data.update(pages=pages, price=price, step="language")
+        keyboard = [[
+            InlineKeyboardButton("O‘zbek", callback_data="uz"),
+            InlineKeyboardButton("Русский", callback_data="ru"),
+            InlineKeyboardButton("English", callback_data="en")
+        ]]
+        await update.message.reply_text(
+            f"Buyurtma: {pages} sahifa\nNarx: {price:,} so‘m\n\nTilni tanlang:",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+
+    await update.message.reply_text("Yangi buyurtma uchun /start yuboring.")
+
+
+async def language(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    required = ("topic", "pages", "price", "type")
+    if not all(k in context.user_data for k in required):
+        await query.message.reply_text("Buyurtma ma’lumotlari topilmadi. /start yuboring.")
+        return
+    if context.user_data.get("step") == "generating":
+        await query.message.reply_text("Buyurtmangiz allaqachon tayyorlanmoqda.")
+        return
+
+    context.user_data["step"] = "generating"
+    await query.message.reply_text("⏳ Buyurtmangiz tayyorlanmoqda...")
+    topic = context.user_data["topic"]
+    pages = context.user_data["pages"]
+    article_type = context.user_data["type"]
+    lang_name = {"uz": "Uzbek", "ru": "Russian", "en": "English"}.get(query.data, "Uzbek")
+
+    prompt = f"""
+Write a high-quality academic {article_type} on: {topic}
+Language: {lang_name}. Use formal academic language and reliable facts.
+Create exactly {pages} main-body sections, each beginning on its own line with
+[[BODY_PAGE_1]], [[BODY_PAGE_2]], and so on through [[BODY_PAGE_{pages}]].
+Use approximately 200-230 words per section. The markers must appear exactly
+once and in order. Do not place markers inside tables.
+For an article, put title, abstract and keywords before the first marker.
+For a referat, the cover and contents are generated by the bot, so begin the
+marked body with introduction, then chapters and conclusion.
+After the final body section, optionally add references under [[REFERENCES]].
+Do not fabricate sources, statistics, citations, institutions or people.
+Use clear headings and connected academic paragraphs. Use Markdown tables
+only where genuinely useful and only with reliable data. Return content only.
+"""
+    try:
+        article = await asyncio.to_thread(generate_with_retry, prompt)
+        split_body_pages(article, pages)
+        order_id = create_order(
+            query.from_user.id, topic, pages, context.user_data["price"],
+            query.data, article_type, article
+        )
+        context.user_data["step"] = "payment"
+        await query.message.reply_text(
+            f"✅ Buyurtmangiz tayyor!\n\nBuyurtma: #{order_id}\n"
+            f"Asosiy matn: {pages} sahifa\nTo‘lov: {context.user_data['price']:,} so‘m\n\n"
+            f"💳 Uzcard: {UZCARD_NUMBER}\n\n"
+            "To‘lovni amalga oshirib, chek rasmini yoki PDF faylini yuboring. "
+            "Chek adminga yuboriladi va bank ilovasidan tekshiriladi."
+        )
+    except Exception:
+        logger.exception("AI generation/order creation failed")
+        context.user_data["step"] = "error"
+        await query.message.reply_text(
+            "Google Gemini hozir vaqtincha band. Iltimos, biroz kutib, "
+            "/start orqali qayta urinib ko‘ring. Bu xatolik uchun qayta to‘lov qilish shart emas."
+        )
+
+
+async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    user_id = update.effective_user.id
+    order = latest_payment_order(user_id)
+    if not order or order["status"] != "awaiting_payment":
+        await update.message.reply_text(
+            "Faol to‘lov buyurtmangiz topilmadi. Yangi buyurtma uchun /start yuboring."
+        )
+        return
+
+    order_id = order["id"]
+    keyboard = [[
+        InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"approve:{order_id}"),
+        InlineKeyboardButton("❌ Rad etish", callback_data=f"reject:{order_id}")
+    ]]
+    caption = (
+        f"💰 Yangi to‘lov cheki\nBuyurtma: #{order_id}\nMijoz ID: {user_id}\n"
+        f"Mavzu: {order['topic'][:250]}\nSahifa: {order['pages']}\n"
+        f"Summa: {order['price']:,} so‘m\n\nBank ilovasidan pul tushganini tekshiring."
+    )
+    try:
+        if update.message.photo:
+            await context.bot.send_photo(
+                ADMIN_ID, update.message.photo[-1].file_id,
+                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+        elif update.message.document:
+            await context.bot.send_document(
+                ADMIN_ID, update.message.document.file_id,
+                caption=caption, reply_markup=InlineKeyboardMarkup(keyboard)
+            )
+        else:
+            await update.message.reply_text("Chek rasmini yoki PDF faylini yuboring.")
+            return
+        update_status(order_id, "checking")
+        await update.message.reply_text("🕒 Chekingiz adminga yuborildi. Tekshiruv natijasini kuting.")
+    except Exception:
+        logger.exception("Receipt forwarding failed")
+        await update.message.reply_text("Chekni yuborishda xatolik yuz berdi. Qayta urinib ko‘ring.")
+
+
+async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id != ADMIN_ID:
+        await query.message.reply_text("Sizda ruxsat yo‘q.")
+        return
+
+    try:
+        action, order_id_text = query.data.split(":")
+        order_id = int(order_id_text)
+    except (ValueError, TypeError):
+        return
+    order = get_order(order_id)
+    if not order or order["status"] != "checking":
+        await query.message.reply_text("Bu buyurtma allaqachon ko‘rib chiqilgan.")
+        return
+
+    if action == "reject":
+        update_status(order_id, "rejected")
+        await context.bot.send_message(
+            order["user_id"],
+            f"❌ #{order_id} buyurtma to‘lovi tasdiqlanmadi. "
+            "To‘lovni tekshirib, /start orqali qayta buyurtma bering."
+        )
+        await query.edit_message_caption(caption=f"❌ #{order_id} rad etildi.")
+        return
+
+    if action != "approve":
+        return
+    update_status(order_id, "approved")
+    keyboard = [
+        [
+            InlineKeyboardButton("📝 Word", callback_data=f"format:docx:{order_id}"),
+            InlineKeyboardButton("📕 PDF", callback_data=f"format:pdf:{order_id}")
+        ],
+        [InlineKeyboardButton("📚 Word + PDF", callback_data=f"format:both:{order_id}")]
+    ]
+    await context.bot.send_message(
+        order["user_id"],
+        f"✅ #{order_id} to‘lovingiz tasdiqlandi!\n\nHujjat formatini tanlang:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+    await query.edit_message_caption(caption=f"✅ #{order_id} to‘lov tasdiqlandi.")
+
 
 async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-
-    _, file_format, order_id_text = query.data.split(":")
-    order_id = int(order_id_text)
-    order = get_order(order_id)
-
-    if not order:
-        await query.message.reply_text("Buyurtma topilmadi.")
+    try:
+        _, fmt, order_id_text = query.data.split(":")
+        order_id = int(order_id_text)
+    except (ValueError, TypeError):
+        await query.message.reply_text("Format tanlovida xatolik. /start yuboring.")
         return
 
-    if order[1] != query.from_user.id:
+    order = get_order(order_id)
+    if not order or order["status"] not in ("approved", "completed"):
+        await query.message.reply_text("Tasdiqlangan buyurtma topilmadi.")
+        return
+    if query.from_user.id != order["user_id"]:
         await query.message.reply_text("Bu buyurtma sizga tegishli emas.")
         return
 
-    if order[8] not in ("approved", "completed"):
-        await query.message.reply_text("Buyurtma hali to‘lov bo‘yicha tasdiqlanmagan.")
-        return
-
-    await query.message.reply_text("📄 Hujjatlar tayyorlanmoqda...")
+    await query.edit_message_text("⏳ Hujjat tayyorlanmoqda...")
+    base = safe_topic_filename(order["topic"])
+    stem = f"{base}_{order_id}"
+    docx_path = OUT_DIR / f"{stem}.docx"
+    pdf_path = OUT_DIR / f"{stem}.pdf"
 
     try:
-        topic_slug = safe_topic_filename(order[2])
-        if file_format in ("docx", "both"):
-            path = f"generated/{topic_slug}_{order_id}.docx"
-            make_word(order, path)
-            with open(path, "rb") as f:
-                await context.bot.send_document(
-                    query.from_user.id, document=f,
-                    filename=f"{topic_slug}.docx",
-                    caption=f"📘 {order[2]} — Word hujjati"
-                )
+        if fmt in ("docx", "both"):
+            await asyncio.to_thread(make_docx, order, docx_path)
+        if fmt in ("pdf", "both"):
+            await asyncio.to_thread(make_pdf, order, pdf_path)
 
-        if file_format in ("pdf", "both"):
-            path = f"generated/{topic_slug}_{order_id}.pdf"
-            make_pdf(order, path)
-            with open(path, "rb") as f:
+        if fmt in ("docx", "both"):
+            with open(docx_path, "rb") as f:
                 await context.bot.send_document(
-                    query.from_user.id, document=f,
-                    filename=f"{topic_slug}.pdf",
-                    caption=f"📕 {order[2]} — PDF hujjati"
+                    order["user_id"], f, filename=f"{base}.docx",
+                    caption="📝 Word hujjatingiz tayyor."
+                )
+        if fmt in ("pdf", "both"):
+            with open(pdf_path, "rb") as f:
+                await context.bot.send_document(
+                    order["user_id"], f, filename=f"{base}.pdf",
+                    caption="📕 PDF hujjatingiz tayyor."
                 )
 
         update_status(order_id, "completed")
-        keyboard = [[InlineKeyboardButton("🆕 Yangi so‘rov", callback_data="new_request")]]
-        await query.message.reply_text(
-            "🎉 Hujjatingiz tayyor! OSON MAQOLA BOT xizmatidan foydalanganingiz uchun rahmat.",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+        await context.bot.send_message(
+            order["user_id"],
+            "🎉 Hujjatingiz tayyor!\n\nYana buyurtma berishingiz mumkin:",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🆕 Yangi so‘rov", callback_data="new_request")
+            ]])
         )
-
     except Exception:
-        logging.exception("Document generation/delivery failed")
-        await query.message.reply_text(
-            "Hujjat yaratishda xatolik yuz berdi. Adminga murojaat qiling."
+        logger.exception("Document generation/delivery failed")
+        await context.bot.send_message(
+            order["user_id"],
+            "Hujjat tayyorlashda xatolik yuz berdi. Adminga murojaat qiling."
         )
 
 
-# ---------------- MAIN ----------------
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Unhandled bot exception", exc_info=context.error)
+    if isinstance(context.error, Conflict):
+        logger.critical(
+            "Telegram polling conflict: another process is using this bot token. "
+            "Stop all other bot instances; only one polling process may run."
+        )
+
 
 def main():
     init_db()
@@ -988,22 +834,14 @@ def main():
     app.add_handler(CallbackQueryHandler(new_request, pattern=r"^new_request$"))
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(article|referat)$"))
     app.add_handler(CallbackQueryHandler(language, pattern=r"^(uz|ru|en)$"))
-    app.add_handler(CallbackQueryHandler(
-        admin_decision, pattern=r"^(approve|reject):\d+$"
-    ))
-    app.add_handler(CallbackQueryHandler(
-        format_handler, pattern=r"^format:(docx|pdf|both):\d+$"
-    ))
+    app.add_handler(CallbackQueryHandler(admin_decision, pattern=r"^(approve|reject):"))
+    app.add_handler(CallbackQueryHandler(format_handler, pattern=r"^format:"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, receipt_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
+    app.add_error_handler(error_handler)
 
-    app.add_handler(MessageHandler(
-        filters.PHOTO | filters.Document.ALL, receipt_handler
-    ))
-    app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND, message_handler
-    ))
-
-    logging.info("OSON MAQOLA BOT started")
-    app.run_polling()
+    logger.info("OSON MAQOLA BOT started; one polling process should be active.")
+    app.run_polling(drop_pending_updates=True, bootstrap_retries=3)
 
 
 if __name__ == "__main__":
