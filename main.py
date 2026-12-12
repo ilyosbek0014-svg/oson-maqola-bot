@@ -228,18 +228,22 @@ in the final Word/PDF documents.
 For an article, put the title, abstract, and keywords BEFORE the first
 BODY_PAGE marker; this front matter is not part of the requested body
 page count. The marked body should contain introduction, numbered
-sections, conclusion, and references as appropriate.
+sections, and conclusion. Put the complete references/bibliography AFTER
+the final BODY_PAGE marker, under a standalone heading [[REFERENCES]].
+References are not included in the requested main-body page count.
 For a referat, begin the marked body with introduction, then numbered
-chapters/sections, conclusion, and references. Its separate cover and
-contents pages are not part of the requested body page count.
+chapters/sections and conclusion. Its separate cover and contents pages
+are not part of the requested body page count.
 Do not invent a university, student, teacher, author, publication,
 citation, source, statistics, or facts. References must be real and
 verifiable; if uncertain, do not invent them.
 
 Use concise meaningful headings and readable connected paragraphs.
 Use Markdown tables only when they genuinely improve understanding;
-avoid oversized tables that could overflow a page. Return document
-content only, with all {pages} page markers included.
+include relevant comparison/statistics tables where useful, but never
+invent data. Keep tables compact enough to fit within their body page.
+Do not add empty filler. Return document content only, with all {pages}
+page markers included exactly once and in order.
 """
 
     try:
@@ -402,7 +406,7 @@ def is_heading(line):
         "KIRISH", "XULOSA", "FOYDALANILGAN ADABIYOTLAR",
         "ASOSIY QISM", "MUNDARIJA", "INTRODUCTION", "CONCLUSION",
         "REFERENCES", "CONTENTS", "ВВЕДЕНИЕ", "ЗАКЛЮЧЕНИЕ",
-        "СПИСОК ЛИТЕРАТУРЫ"
+        "СПИСОК ЛИТЕРАТУРЫ", "FOYDALANILGAN ADABIYOTLAR"
     )
     return upper.startswith(terms)
 
@@ -456,26 +460,56 @@ def parse_content(article):
 
 
 def split_body_pages(article, expected_pages):
-    """Split AI output into front matter and explicitly marked body pages."""
+    """Return front matter, exact marked body sections, and non-counted references."""
     pattern = re.compile(r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$", re.MULTILINE)
     matches = list(pattern.finditer(article))
     if not matches:
-        # Safe fallback for older saved orders that do not contain page markers.
-        return "", [article]
+        raise ValueError("AI output does not contain page markers")
 
     front_matter = article[:matches[0].start()].strip()
     pages = []
+    back_matter = ""
     for index, match in enumerate(matches):
         start = match.end()
         end = matches[index + 1].start() if index + 1 < len(matches) else len(article)
-        pages.append(article[start:end].strip())
+        section = article[start:end].strip()
+        if index == len(matches) - 1:
+            ref_match = re.search(
+                r"(?im)^\s*(?:\[\[REFERENCES\]\]|FOYDALANILGAN ADABIYOTLAR|REFERENCES|СПИСОК ЛИТЕРАТУРЫ)\s*$",
+                section
+            )
+            if ref_match:
+                pages.append(section[:ref_match.start()].strip())
+                back_matter = section[ref_match.start():].strip()
+                back_matter = re.sub(
+                    r"(?im)^\s*\[\[REFERENCES\]\]\s*$",
+                    "FOYDALANILGAN ADABIYOTLAR", back_matter
+                )
+                back_matter = re.sub(
+                    r"(?im)^(FOYDALANILGAN ADABIYOTLAR)\s*\n\s*\1\b",
+                    r"\1", back_matter
+                )
+            else:
+                pages.append(section)
+        else:
+            pages.append(section)
 
-    # Keep exactly the requested number of marked sections. Missing sections
-    # are left visibly empty rather than silently changing the requested count.
-    pages = pages[:expected_pages]
-    while len(pages) < expected_pages:
-        pages.append("")
-    return front_matter, pages
+    if len(pages) != expected_pages:
+        raise ValueError(
+            f"Expected {expected_pages} body pages, received {len(pages)}"
+        )
+    if any(not page for page in pages):
+        raise ValueError("One or more requested body pages are empty")
+    return front_matter, pages, back_matter
+
+
+def safe_topic_filename(topic, max_length=70):
+    """Create a readable, cross-platform filename from the requested topic."""
+    value = re.sub(r'[\\/:*?"<>|]+', " ", str(topic))
+    value = re.sub(r"\s+", "_", value.strip())
+    value = "".join(ch for ch in value if ch.isalnum() or ch in "_-.")
+    value = value.strip("._-")[:max_length]
+    return value or "Mavzu"
 
 
 # ---------------- WORD DESIGN ----------------
@@ -614,7 +648,7 @@ def make_word(order, filename):
     setup_word(doc)
     topic, article_type, article = order[2], order[6], order[7]
 
-    front_matter, body_pages = split_body_pages(article, order[3])
+    front_matter, body_pages, back_matter = split_body_pages(article, order[3])
 
     if article_type == "referat":
         add_cover_word(doc, topic)
@@ -662,6 +696,28 @@ def make_word(order, filename):
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
                 p.paragraph_format.first_line_indent = Cm(1)
                 p.add_run(content)
+
+    if back_matter:
+        doc.add_page_break()
+        for kind, content in parse_content(back_matter):
+            if kind == "h":
+                doc.add_paragraph(content, style="Heading 1")
+            elif kind == "p":
+                p = doc.add_paragraph(content)
+                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            elif kind == "table":
+                table = doc.add_table(rows=0, cols=len(content[0]))
+                table.alignment = WD_TABLE_ALIGNMENT.CENTER
+                table.style = "Table Grid"
+                for ri, row in enumerate(content):
+                    cells = table.add_row().cells
+                    for ci, value in enumerate(row):
+                        set_cell_text(cells[ci], value, bold=(ri == 0),
+                                      color=RGBColor(255, 255, 255) if ri == 0 else None)
+                        if ri == 0:
+                            shade_cell(cells[ci], "1F3A59")
+                        elif ri % 2 == 0:
+                            shade_cell(cells[ci], "F1F4F8")
 
     doc.save(filename)
 
@@ -787,7 +843,7 @@ def make_pdf(order, filename):
     story = []
     topic, article_type, article = order[2], order[6], order[7]
 
-    front_matter, body_pages = split_body_pages(article, order[3])
+    front_matter, body_pages, back_matter = split_body_pages(article, order[3])
 
     if article_type == "referat":
         add_cover_pdf(story, topic, styles, font, bold_font)
@@ -833,6 +889,27 @@ def make_pdf(order, filename):
                 safe = html.escape(content).replace("\n", "<br/>")
                 story.append(Paragraph(safe, body_style))
 
+    if back_matter:
+        story.append(PageBreak())
+        for kind, content in parse_content(back_matter):
+            if kind == "h":
+                story.append(Paragraph(html.escape(content), heading_style))
+            elif kind == "p":
+                story.append(Paragraph(html.escape(content), body_style))
+            elif kind == "table":
+                data = [[Paragraph(html.escape(cell), body_style) for cell in row]
+                        for row in content]
+                t = Table(data, repeatRows=1, hAlign="CENTER")
+                t.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C8D0DC")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+                     [colors.white, colors.HexColor("#F1F4F8")]),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
+                ]))
+                story.append(t)
+
     pdf = SimpleDocTemplate(
         filename, pagesize=A4,
         rightMargin=1.8 * cm, leftMargin=3 * cm,
@@ -866,22 +943,25 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.message.reply_text("📄 Hujjatlar tayyorlanmoqda...")
 
     try:
+        topic_slug = safe_topic_filename(order[2])
         if file_format in ("docx", "both"):
-            path = f"generated/order_{order_id}.docx"
+            path = f"generated/{topic_slug}_{order_id}.docx"
             make_word(order, path)
             with open(path, "rb") as f:
                 await context.bot.send_document(
                     query.from_user.id, document=f,
-                    filename=f"OSON_MAQOLA_{order_id}.docx"
+                    filename=f"{topic_slug}.docx",
+                    caption=f"📘 {order[2]} — Word hujjati"
                 )
 
         if file_format in ("pdf", "both"):
-            path = f"generated/order_{order_id}.pdf"
+            path = f"generated/{topic_slug}_{order_id}.pdf"
             make_pdf(order, path)
             with open(path, "rb") as f:
                 await context.bot.send_document(
                     query.from_user.id, document=f,
-                    filename=f"OSON_MAQOLA_{order_id}.pdf"
+                    filename=f"{topic_slug}.pdf",
+                    caption=f"📕 {order[2]} — PDF hujjati"
                 )
 
         update_status(order_id, "completed")
