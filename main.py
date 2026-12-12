@@ -3,7 +3,7 @@ import re
 import html
 import sqlite3
 import logging
-from reportlab.lib.enums import TA_RIGHT
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
@@ -23,7 +23,7 @@ from reportlab.platypus import (
 )
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
@@ -120,6 +120,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def new_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    keyboard = [
+        [InlineKeyboardButton("📝 Maqola yaratish", callback_data="article")],
+        [InlineKeyboardButton("📚 Referat", callback_data="referat")]
+    ]
+    await query.message.reply_text(
+        "Yangi buyurtma uchun xizmatni tanlang:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
 async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -150,10 +164,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("1 dan 50 gacha son kiriting.")
             return
 
-        if pages <= 5:
+        if pages <= 10:
             price = 15000
-        elif pages <= 14:
-            price = pages * 3000
+        elif pages <= 15:
+            price = 20000
         elif pages <= 30:
             price = 30000
         else:
@@ -198,27 +212,34 @@ async def language(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang_name = language_names.get(query.data, "Uzbek")
 
     prompt = f"""
-Create a high-quality academic {article_type} on: {topic}
-Write in {lang_name}. Target length: approximately {pages} A4 pages.
-Use formal academic language and a clear structure.
+Write a high-quality academic {article_type} on: {topic}
+Language: {lang_name}. Use formal academic language and reliable facts.
 
-For an article: title, abstract, keywords, introduction, numbered
-sections, conclusion, and references.
-For a referat: title, introduction, numbered chapters/sections,
-conclusion, and references. Do not invent a university, student,
-teacher, author, publication, citation, or source.
+MAIN BODY PAGE COUNT IS IMPORTANT: create exactly {pages} separately
+marked main-body page sections. Start each section on a new line using
+these exact markers, in order: [[BODY_PAGE_1]], [[BODY_PAGE_2]], ...
+through [[BODY_PAGE_{pages}]]. Do not omit, repeat, or renumber markers.
+Each marked section should contain about 200-230 words, suitable for one
+A4 page in Times New Roman 12 pt with 1.5 line spacing. Keep each section
+compact enough to fit on one page. Do not put a page marker inside a table.
+The markers are technical separators and must not appear as visible text
+in the final Word/PDF documents.
 
-Formatting instructions:
-- Use concise, meaningful section headings.
-- Include Markdown tables (using | columns) only when a table genuinely
-  improves understanding of the topic, such as comparisons, timelines,
-  classifications, or clearly sourced figures.
-- Do not fabricate statistics or facts. If reliable figures are not
-  available, use a qualitative comparison table instead.
-- Do not add decorative tables.
-- Keep paragraphs readable and logically connected.
-- References must be real and verifiable; if uncertain, do not invent them.
-Return the document content only, without explaining these instructions.
+For an article, put the title, abstract, and keywords BEFORE the first
+BODY_PAGE marker; this front matter is not part of the requested body
+page count. The marked body should contain introduction, numbered
+sections, conclusion, and references as appropriate.
+For a referat, begin the marked body with introduction, then numbered
+chapters/sections, conclusion, and references. Its separate cover and
+contents pages are not part of the requested body page count.
+Do not invent a university, student, teacher, author, publication,
+citation, source, statistics, or facts. References must be real and
+verifiable; if uncertain, do not invent them.
+
+Use concise meaningful headings and readable connected paragraphs.
+Use Markdown tables only when they genuinely improve understanding;
+avoid oversized tables that could overflow a page. Return document
+content only, with all {pages} page markers included.
 """
 
     try:
@@ -229,6 +250,16 @@ Return the document content only, without explaining these instructions.
         article = (response.text or "").strip()
         if not article:
             raise ValueError("AI returned empty content")
+
+        page_markers = re.findall(
+            r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$",
+            article, flags=re.MULTILINE
+        )
+        expected_markers = [str(i) for i in range(1, pages + 1)]
+        if page_markers != expected_markers:
+            raise ValueError(
+                f"AI page markers mismatch: expected {pages}, got {len(page_markers)}"
+            )
 
         order_id = create_order(
             query.from_user.id, topic, pages, context.user_data["price"],
@@ -424,6 +455,29 @@ def parse_content(article):
     return blocks
 
 
+def split_body_pages(article, expected_pages):
+    """Split AI output into front matter and explicitly marked body pages."""
+    pattern = re.compile(r"^\s*\[\[BODY_PAGE_(\d+)\]\]\s*$", re.MULTILINE)
+    matches = list(pattern.finditer(article))
+    if not matches:
+        # Safe fallback for older saved orders that do not contain page markers.
+        return "", [article]
+
+    front_matter = article[:matches[0].start()].strip()
+    pages = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(article)
+        pages.append(article[start:end].strip())
+
+    # Keep exactly the requested number of marked sections. Missing sections
+    # are left visibly empty rather than silently changing the requested count.
+    pages = pages[:expected_pages]
+    while len(pages) < expected_pages:
+        pages.append("")
+    return front_matter, pages
+
+
 # ---------------- WORD DESIGN ----------------
 
 NAVY = RGBColor(31, 58, 89)
@@ -560,6 +614,8 @@ def make_word(order, filename):
     setup_word(doc)
     topic, article_type, article = order[2], order[6], order[7]
 
+    front_matter, body_pages = split_body_pages(article, order[3])
+
     if article_type == "referat":
         add_cover_word(doc, topic)
     else:
@@ -569,32 +625,43 @@ def make_word(order, filename):
         r.bold = True
         r.font.size = Pt(16)
         r.font.color.rgb = NAVY
+        if front_matter:
+            for kind, content in parse_content(front_matter):
+                if kind == "h":
+                    doc.add_paragraph(content, style="Heading 1")
+                elif kind == "p":
+                    p = doc.add_paragraph(content)
+                    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            doc.add_page_break()
 
-    for kind, content in parse_content(article):
-        if kind == "h":
-            doc.add_paragraph(content, style="Heading 1")
-        elif kind == "table":
-            table = doc.add_table(rows=0, cols=len(content[0]))
-            table.alignment = WD_TABLE_ALIGNMENT.CENTER
-            table.style = "Table Grid"
-            for ri, row in enumerate(content):
-                cells = table.add_row().cells
-                for ci, value in enumerate(row):
-                    set_cell_text(
-                        cells[ci], value,
-                        bold=(ri == 0),
-                        color=RGBColor(255, 255, 255) if ri == 0 else None
-                    )
-                    if ri == 0:
-                        shade_cell(cells[ci], "1F3A59")
-                    elif ri % 2 == 0:
-                        shade_cell(cells[ci], "F1F4F8")
-            doc.add_paragraph()
-        else:
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-            p.paragraph_format.first_line_indent = Cm(1)
-            p.add_run(content)
+    for page_index, page_text in enumerate(body_pages):
+        if page_index:
+            doc.add_page_break()
+        for kind, content in parse_content(page_text):
+            if kind == "h":
+                doc.add_paragraph(content, style="Heading 1")
+            elif kind == "table":
+                table = doc.add_table(rows=0, cols=len(content[0]))
+                table.alignment = WD_TABLE_ALIGNMENT.CENTER
+                table.style = "Table Grid"
+                for ri, row in enumerate(content):
+                    cells = table.add_row().cells
+                    for ci, value in enumerate(row):
+                        set_cell_text(
+                            cells[ci], value,
+                            bold=(ri == 0),
+                            color=RGBColor(255, 255, 255) if ri == 0 else None
+                        )
+                        if ri == 0:
+                            shade_cell(cells[ci], "1F3A59")
+                        elif ri % 2 == 0:
+                            shade_cell(cells[ci], "F1F4F8")
+                doc.add_paragraph()
+            else:
+                p = doc.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                p.paragraph_format.first_line_indent = Cm(1)
+                p.add_run(content)
 
     doc.save(filename)
 
@@ -679,8 +746,8 @@ def make_pdf(order, filename):
     )
     body_style = ParagraphStyle(
         "Body", parent=base["BodyText"], fontName=font,
-        fontSize=10.5, leading=16, alignment=TA_JUSTIFY,
-        spaceAfter=8
+        fontSize=12, leading=18, alignment=TA_JUSTIFY,
+        spaceAfter=6
     )
     cover_institution = ParagraphStyle(
         "CoverInstitution", parent=body_style, fontName=bold_font,
@@ -720,44 +787,56 @@ def make_pdf(order, filename):
     story = []
     topic, article_type, article = order[2], order[6], order[7]
 
+    front_matter, body_pages = split_body_pages(article, order[3])
+
     if article_type == "referat":
         add_cover_pdf(story, topic, styles, font, bold_font)
     else:
         story.append(Paragraph(html.escape(topic), title_style))
+        if front_matter:
+            for kind, content in parse_content(front_matter):
+                if kind == "h":
+                    story.append(Paragraph(html.escape(content), heading_style))
+                elif kind == "p":
+                    story.append(Paragraph(html.escape(content), body_style))
+            story.append(PageBreak())
 
-    for kind, content in parse_content(article):
-        if kind == "h":
-            story.append(Paragraph(html.escape(content), heading_style))
-        elif kind == "table":
-            data = []
-            for row in content:
-                data.append([
-                    Paragraph(html.escape(cell), body_style)
-                    for cell in row
-                ])
-            t = Table(data, repeatRows=1, hAlign="CENTER")
-            t.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C8D0DC")),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1),
-                 [colors.white, colors.HexColor("#F1F4F8")]),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
-            ]))
-            story.append(t)
-            story.append(Spacer(1, 10))
-        else:
-            safe = html.escape(content).replace("\n", "<br/>")
-            story.append(Paragraph(safe, body_style))
+    for page_index, page_text in enumerate(body_pages):
+        if page_index:
+            story.append(PageBreak())
+        for kind, content in parse_content(page_text):
+            if kind == "h":
+                story.append(Paragraph(html.escape(content), heading_style))
+            elif kind == "table":
+                data = []
+                for row in content:
+                    data.append([
+                        Paragraph(html.escape(cell), body_style)
+                        for cell in row
+                    ])
+                t = Table(data, repeatRows=1, hAlign="CENTER")
+                t.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3A59")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#C8D0DC")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+                     [colors.white, colors.HexColor("#F1F4F8")]),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
+                ]))
+                story.append(t)
+                story.append(Spacer(1, 10))
+            else:
+                safe = html.escape(content).replace("\n", "<br/>")
+                story.append(Paragraph(safe, body_style))
 
     pdf = SimpleDocTemplate(
         filename, pagesize=A4,
-        rightMargin=2 * cm, leftMargin=2.5 * cm,
-        topMargin=2 * cm, bottomMargin=2 * cm
+        rightMargin=1.8 * cm, leftMargin=3 * cm,
+        topMargin=2.2 * cm, bottomMargin=2 * cm
     )
     pdf.build(story, onFirstPage=pdf_page, onLaterPages=pdf_page)
 
@@ -806,8 +885,10 @@ async def format_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
         update_status(order_id, "completed")
+        keyboard = [[InlineKeyboardButton("🆕 Yangi so‘rov", callback_data="new_request")]]
         await query.message.reply_text(
-            "🎉 Hujjatingiz tayyor! OSON MAQOLA BOT xizmatidan foydalanganingiz uchun rahmat."
+            "🎉 Hujjatingiz tayyor! OSON MAQOLA BOT xizmatidan foydalanganingiz uchun rahmat.",
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
     except Exception:
@@ -824,6 +905,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(new_request, pattern=r"^new_request$"))
     app.add_handler(CallbackQueryHandler(choose, pattern=r"^(article|referat)$"))
     app.add_handler(CallbackQueryHandler(language, pattern=r"^(uz|ru|en)$"))
     app.add_handler(CallbackQueryHandler(
