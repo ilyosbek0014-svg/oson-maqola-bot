@@ -80,6 +80,14 @@ def init_db():
                 status TEXT NOT NULL
             )
         """)
+                con.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         con.commit()
 
 
@@ -551,6 +559,13 @@ def pdf_blocks(blocks, body_style, heading_style):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+        user = update.effective_user
+    with connect_db() as con:
+        con.execute("""
+            INSERT OR IGNORE INTO users
+            (user_id, username, first_name)
+            VALUES (?, ?, ?)
+        """, (user.id, user.username, user.first_name))
     await update.message.reply_text(
         "Assalomu alaykum! OSON MAQOLA BOTga xush kelibsiz.\n\nKerakli xizmatni tanlang:",
         reply_markup=main_menu()
