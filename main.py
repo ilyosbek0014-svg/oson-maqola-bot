@@ -141,18 +141,18 @@ def latest_payment_order(user_id):
 
 def price_for_pages(pages):
     if pages <= 10:
-        return 10000
+        return 5000
     if pages <= 15:
-        return 20000
+        return 10000
     if pages <= 30:
-        return 30000
+        return 20000
     return 35000
 
 
 def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📝 Maqola yaratish", callback_data="article")],
-        [InlineKeyboardButton("📚 Referat", callback_data="referat")]
+        [InlineKeyboardButton("📚Mustaqil ish, Referat", callback_data="referat")]
     ])
 
 
