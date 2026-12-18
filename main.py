@@ -143,10 +143,10 @@ def price_for_pages(pages):
     if pages <= 10:
         return 5000
     if pages <= 15:
-        return 10000
+        return 5000
     if pages <= 30:
-        return 20000
-    return 35000
+        return 7000
+    return 10000
 
 
 def main_menu():
